@@ -5,4 +5,4 @@
 
 ## 📖 Documentation coming soon
 
-Made with ❤️ by (slabcache)[https://github.com/slabcache]
+Made with ❤️ by [slabcache](https://github.com/slabcache)
