@@ -1,199 +1,224 @@
-type ServerResponseBody =
+import type { ServerWebSocket } from 'bun';
+
+export type Locals = Record<string | number | symbol, unknown>;
+
+export type Address = { hostname: string; port: number };
+
+export type BodyLimits = { max_body_bytes: number; body_timeout_ms: number };
+
+type ResponseBody =
   | null
   | string
   | BufferSource
   | FormData
+  | Blob
   | ReadableStream<Uint8Array>;
 
-export type Locals = Record<string | number | symbol, unknown>;
-
-/** The response data that can be sent in response. */
 export type ServerResponse = {
-  body?: ServerResponseBody;
+  body?: ResponseBody;
   headers?: Headers | Record<string, string>;
   status?: number;
 };
 
-/** The request class that is passed to handlers. */
+export type SocketData<L extends Locals = Locals> = {
+  handlers: SocketHandlers<L>;
+  locals: Partial<L>;
+  params: Map<string, string | undefined>;
+  addr: Address;
+};
+
+export type Socket<L extends Locals = Locals> = ServerWebSocket<SocketData<L>>;
+
+export type SocketHandlers<L extends Locals = Locals> = {
+  open?: (ws: Socket<L>) => unknown;
+  message?: (ws: Socket<L>, message: string | Buffer) => unknown;
+  close?: (ws: Socket<L>, code: number, reason: string) => unknown;
+  drain?: (ws: Socket<L>) => unknown;
+};
+
+export type Upgrader<L extends Locals = Locals> = (
+  data: SocketData<L>,
+  headers?: HeadersInit,
+) => boolean;
+
+export class ServerBodyError extends Error {
+  constructor(readonly status: 400 | 408 | 413, message: string) {
+    super(message);
+  }
+}
+
+const decode = (text: string): string => {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+};
+
+const parse_cookies = (header: string | null): Map<string, string> => {
+  const cookies = new Map<string, string>();
+
+  for (const crumb of header?.split(';') ?? []) {
+    const at = crumb.indexOf('=');
+    const key = (at < 0 ? crumb : crumb.slice(0, at)).trim();
+    const value = at < 0 ? '' : crumb.slice(at + 1).trim();
+
+    if (key) cookies.set(decode(key), decode(value));
+  }
+
+  return cookies;
+};
+
 export class ServerRequest<L extends Locals> {
   #request: Request;
   #respond: (response: Response) => void;
+  #upgrade?: Upgrader<L>;
+  #limits: BodyLimits;
 
-  /** Response context that can be used accross handlers. Will be used if `respond` function hadn't been called by the end of the cycle. */
-  response: Required<Omit<ServerResponse, 'headers'> & { headers: Headers }>;
-  /** The address that the request was made from. Null if unix socket was used. */
-  readonly addr: Deno.NetAddr;
-  /** The full URL that the request was made to. */
+  readonly addr: Address;
   readonly href: string;
-  /** The request body. */
-  readonly body: ReadableStream<Uint8Array> | null;
-  /** The HTTP method used to make the request. */
   readonly method: string;
-  /** The referrer of the request. */
   readonly referrer: string;
-  /** The request headers. */
   readonly headers: Headers;
-  /** The request cookies. */
-  readonly cookie: Map<string, string>;
-  /** The request query. */
   readonly query: URLSearchParams;
-  /** Has the request been responded to yet. */
+  readonly cookie: Map<string, string>;
+  readonly body: ReadableStream<Uint8Array> | null;
+
+  response: Required<Omit<ServerResponse, 'headers'>> & { headers: Headers } =
+    { status: 404, headers: new Headers(), body: null };
   responded = false;
-  /** Can the request be upgraded. */
-  upgradable = false;
-  /** Has the request been upgraded yet. */
-  upgraded = false;
-  /** Local context that can be used accross handlers. */
   locals: Partial<L> = {};
-
-  /** Consumes the request body and attempts to parse it to JSON. */
-  json: <T = unknown>() => Promise<T>;
-  /** Consumes the request body and converts it to string. */
-  text: () => Promise<string>;
-  /** Consumes the request body and returns it as ArrayBuffer. */
-  buffer: () => Promise<ArrayBuffer>;
-  /** Consumes the request body and returns it as a FormData object. */
-  form: () => Promise<FormData>;
-  /** Consumes the request body and returns it as a Blob object. */
-  blob: () => Promise<Blob>;
-  /** Has the request body been consumed yet. */
-  get consumed() {
-    return this.#request.bodyUsed;
-  }
-
-  /** Parameters that have been parsed from a spciefied route. */
   params: Map<string, string | undefined> = new Map();
-  /** The route that the request was made to. Null if no route was specified. */
   route: string | null = null;
 
   constructor(
     request: Request,
-    addr: Deno.NetAddr,
-    respond: (res: Response) => void,
+    addr: Address,
+    respond: (response: Response) => void,
+    limits: BodyLimits = { max_body_bytes: 1 << 20, body_timeout_ms: 10_000 },
+    upgrade?: Upgrader<L>,
   ) {
     this.#request = request;
     this.#respond = respond;
-    this.response = {
-      body: null,
-      headers: new Headers(),
-      status: 404,
-    };
+    this.#upgrade = upgrade;
+    this.#limits = limits;
 
     this.addr = addr;
-    this.body = request.body;
     this.href = request.url;
     this.method = request.method;
     this.referrer = request.referrer;
-
-    this.json = request.json.bind(request);
-    this.text = request.text.bind(request);
-    this.buffer = request.arrayBuffer.bind(request);
-    this.form = request.formData.bind(request);
-    this.blob = request.blob.bind(request);
-
     this.headers = request.headers;
     this.query = new URL(request.url).searchParams;
-
-    this.cookie = new Map();
-
-    if (this.headers.has('cookie')) {
-      const cookie = this.headers.get('cookie');
-      const crumbs = cookie?.split(';');
-
-      if (!crumbs) return;
-
-      for (const crumb of crumbs) {
-        const [key, value] = [...crumb.split('='), ''];
-        this.cookie.set(
-          decodeURIComponent(key.trim()),
-          decodeURIComponent(value.trim()),
-        );
-      }
-    }
-
-    const upgrade = this.headers.get('upgrade');
-    const secret = this.headers.get('sec-websocket-key');
-
-    if (
-      upgrade?.toLowerCase() === 'websocket' &&
-      secret && secret !== ''
-    ) this.upgradable = true;
+    this.cookie = parse_cookies(request.headers.get('cookie'));
+    this.body = request.body;
   }
 
-  /**
-   * Responds to the request with the given response.
-   *
-   * @param response The response data to send.
-   *
-   * @example
-   * ```ts
-   * server.get('/hello', ({ respond }) => {››
-   *   respond({
-   *     body: 'Hello, World!',
-   *     headers: { 'Content-Type': 'text/plain' },
-   *     status: 200,
-   *   });
-   * });
-   */
-  respond = (response?: ServerResponse): void => {
-    const status = response?.status ?? this.response.status;
-    const headers = response?.headers ?? this.response.headers;
-    const body = response?.body ?? this.response.body;
+  get consumed(): boolean {
+    return this.#request.bodyUsed;
+  }
 
-    response instanceof Response
-      ? this.#respond(response)
-      : this.#respond(new Response(body, { status, headers }));
+  json = async <T = unknown>(max_bytes?: number): Promise<T> => {
+    const text = await this.text(max_bytes);
 
-    this.responded = true;
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new ServerBodyError(400, 'invalid_json');
+    }
   };
 
-  /**
-   * Upgrades the request to a WebSocket connection.
-   *
-   * @returns A promise that resolves to the WebSocket connection, or null if the request cannot be upgraded.
-   *
-   * @example
-   * ```ts
-   * server.get('/ws', async ({ upgrade }) => {
-   *   const socket = await upgrade();
-   *
-   *   if (!socket) return;
-   *
-   *   socket.send('Hello, World');
-   * });
-   */
-  upgrade = (): Promise<WebSocket | null> => {
-    return new Promise((resolve, reject) => {
-      if (!this.upgradable || this.upgraded) return reject(null);
+  text = async (max_bytes?: number): Promise<string> =>
+    new TextDecoder().decode(await this.#read(max_bytes));
 
-      try {
-        const { socket, response } = Deno.upgradeWebSocket(this.#request);
+  buffer = async (max_bytes?: number): Promise<ArrayBuffer> =>
+    (await this.#read(max_bytes)).buffer as ArrayBuffer;
 
-        this.#respond(response);
-        this.responded = true;
-        this.upgraded = true;
-        resolve(socket);
-      } catch {
-        reject(null);
-      }
-    });
+  form = async (max_bytes?: number): Promise<FormData> =>
+    await this.#as_response(await this.#read(max_bytes)).formData();
+
+  blob = async (max_bytes?: number): Promise<Blob> =>
+    await this.#as_response(await this.#read(max_bytes)).blob();
+
+  respond = (response?: ServerResponse | Response): void => {
+    if (this.responded) return;
+    this.responded = true;
+
+    if (response instanceof Response) return this.#respond(response);
+
+    const {
+      status = this.response.status,
+      headers = this.response.headers,
+      body = this.response.body,
+    } = response ?? {};
+
+    this.#respond(new Response(body, { status, headers }));
   };
 
-  /**
-   * Redirects the request to the given URL.
-   *
-   * @param url The URL to redirect to.
-   *
-   * @example
-   * ```ts
-   * server.get('/search', ({ redirect }) => {
-   *   redirect('https://google.com');
-   * });
-   */
-  redirect = (url: string): void => {
-    this.responded = true;
-    this.#respond(
+  redirect = (url: string): void =>
+    this.respond(
       new Response(null, { status: 302, headers: { location: url } }),
     );
+
+  upgrade = (handlers: SocketHandlers<L>, headers?: HeadersInit): boolean => {
+    if (this.responded || !this.#upgrade) return false;
+
+    const { locals, params, addr } = this;
+    const upgraded = this.#upgrade({ handlers, locals, params, addr }, headers);
+    if (upgraded) this.responded = true;
+
+    return upgraded;
   };
+
+  #read = async (
+    max_bytes = this.#limits.max_body_bytes,
+  ): Promise<Uint8Array> => {
+    const too_large = () => new ServerBodyError(413, 'body_too_large');
+    const too_slow = () => new ServerBodyError(408, 'body_too_slow');
+
+    if (Number(this.headers.get('content-length')) > max_bytes) {
+      throw too_large();
+    }
+    if (!this.#request.body) return new Uint8Array();
+
+    const reader = this.#request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    let timed_out = false;
+
+    const timer = setTimeout(() => {
+      timed_out = true;
+      reader.cancel();
+    }, this.#limits.body_timeout_ms);
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        size += value.length;
+        if (size > max_bytes) {
+          await reader.cancel();
+          throw too_large();
+        }
+        chunks.push(value);
+      }
+      if (timed_out) throw too_slow();
+    } catch (error) {
+      throw error instanceof ServerBodyError ? error : too_slow();
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const body = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      body.set(chunk, offset);
+      offset += chunk.length;
+    }
+
+    return body;
+  };
+
+  #as_response = (body: Uint8Array): Response =>
+    new Response(body as BufferSource, { headers: this.headers });
 }

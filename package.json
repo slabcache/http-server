@@ -1,0 +1,12 @@
+{
+  "name": "http-server",
+  "version": "0.2.0",
+  "type": "module",
+  "module": "mod.ts",
+  "exports": { ".": "./mod.ts" },
+  "scripts": { "check": "tsc --noEmit" },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5"
+  }
+}

@@ -5,64 +5,52 @@ import { file } from './file.ts';
 
 type StaticRules = {
   default?: {
-    /** Access control header that is sent with every response sent by the handler. */
     'access-control-allow-origin'?: string;
-    /** Default cache control header that is sent with response if specific to it rule isn't present */
     'cache-control'?: string;
   };
-
-  paths?: {
-    /** Cache control header string for a specified file. */
-    [route: string]: string;
-  };
+  paths?: Record<string, string>;
 };
 
-/**
- * Creates a handler that serves static files from a specified directory.
- *
- * @param root The root directory to serve files from.
- * @param rules The rules to use when serving files.
- *
- * @example
- * ```ts
- * server.get('/public', serve('./assets/'));
- * ```
- */
-export const serve = <L extends Locals>(
+const is_safe_path = (path: string): boolean =>
+  !/[\\:\0]/.test(path) && !path.split('/').includes('..');
+
+export const serve = <L extends Locals = Locals>(
   root: string,
   rules: StaticRules = {},
 ): Handler<L> => {
-  rules.default ??= {};
-  rules.default['access-control-allow-origin'] ??= '*';
-  rules.default['cache-control'] ??= 'max-age=0';
-  rules.paths ??= {};
+  const allow_origin = rules.default?.['access-control-allow-origin'];
+  const cache_control = rules.default?.['cache-control'] ?? 'max-age=0';
+  const paths = rules.paths ?? {};
 
-  const delimiter = Deno.build.os === 'windows' ? '\\' : '/';
-
-  return async ({ href, respond, route }) => {
+  return async ({ href, headers: request_headers, respond, route }) => {
     const pattern = new URLPattern({ pathname: route ?? '/*' });
-    if (!pattern.test(href)) return;
+    const raw = pattern.exec(href)?.pathname.groups['0'];
+    if (raw === undefined) return;
 
-    const path = pattern.exec(href)?.pathname.groups?.['0'];
-    const response = await file(`${root}${delimiter}${path}`);
+    let path: string;
+    try {
+      path = decodeURIComponent(raw);
+    } catch {
+      return respond({ status: 400 });
+    }
+    if (!is_safe_path(path)) return respond({ status: 404 });
 
-    if (response.status === 404) return respond(response);
+    const response = await file(`${root}/${path}`);
+    if (!response.headers) return respond(response);
 
-    const headers = response.headers;
+    const { headers } = response;
+    const etag = `"${headers.get('content-length')}-${
+      headers.get('last-modified')
+    }"`;
 
-    const size = headers?.get('content-length')!;
-    const mtime = headers?.get('last-modified')!;
-    const etag = `"${size}-${mtime}"`;
+    headers.set('etag', etag);
+    headers.set('cache-control', paths[`/${path}`] ?? cache_control);
+    if (allow_origin) headers.set('access-control-allow-origin', allow_origin);
 
-    headers?.append('etag', etag);
-    headers?.append(
-      'access-control-allow-origin',
-      rules.default!['access-control-allow-origin']!,
-    );
-    headers?.append(
-      'cache-control',
-      rules.paths?.[`/${path}`] ?? rules.default!['cache-control']!,
-    );
+    if (request_headers.get('if-none-match') === etag) {
+      headers.delete('content-length');
+      return respond({ status: 304, headers });
+    }
 
     respond({ ...response, headers });
   };
